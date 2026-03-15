@@ -456,6 +456,322 @@ struct ActiveCommand {
     file_extension: Option<String>,
 }
 
+fn inline_edit_diff_text_bytes(content: &[ToolCallContent]) -> usize {
+    content
+        .iter()
+        .map(|item| match item {
+            ToolCallContent::Diff(diff) => {
+                diff.old_text.as_deref().map_or(0, str::len) + diff.new_text.len()
+            }
+            ToolCallContent::Content(_) | ToolCallContent::Terminal(_) | _ => 0,
+        })
+        .sum()
+}
+
+fn oversized_inline_edit_payload_metadata(
+    locations: &[ToolCallLocation],
+    content: &[ToolCallContent],
+) -> Option<InlineEditPayloadMetadata> {
+    let inline_bytes = inline_edit_diff_text_bytes(content);
+    if inline_bytes <= MAX_INLINE_EDIT_DIFF_TEXT_BYTES {
+        return None;
+    }
+
+    Some(InlineEditPayloadMetadata {
+        file_count: locations.len(),
+        inline_bytes,
+    })
+}
+
+fn inline_edit_payload_summary_text(metadata: InlineEditPayloadMetadata) -> String {
+    let noun = if metadata.file_count == 1 {
+        "file"
+    } else {
+        "files"
+    };
+
+    format!(
+        "Patch preview omitted because the inline edit payload is too large to send reliably over ACP ({} {noun}, ~{} characters).",
+        metadata.file_count, metadata.inline_bytes
+    )
+}
+
+fn limit_inline_edit_content(
+    locations: &[ToolCallLocation],
+    content: Vec<ToolCallContent>,
+) -> Vec<ToolCallContent> {
+    let Some(metadata) = oversized_inline_edit_payload_metadata(locations, &content) else {
+        return content;
+    };
+
+    let mut limited = vec![inline_edit_payload_summary_text(metadata).into()];
+    limited.extend(
+        content
+            .into_iter()
+            .filter(|item| !matches!(item, ToolCallContent::Diff(_))),
+    );
+    limited
+}
+
+fn parse_apply_patch_call_for_cwd(
+    cwd: &Path,
+    input: &str,
+) -> Option<(String, Vec<ToolCallLocation>, Vec<ToolCallContent>)> {
+    let parsed = parse_patch(input).ok()?;
+
+    let mut locations = Vec::new();
+    let mut file_names = Vec::new();
+    let mut content = Vec::new();
+
+    for hunk in &parsed.hunks {
+        match hunk {
+            codex_apply_patch::Hunk::AddFile { path, contents } => {
+                let full_path = cwd.join(path);
+                file_names.push(path.display().to_string());
+                locations.push(ToolCallLocation::new(full_path.clone()));
+                content.push(ToolCallContent::Diff(Diff::new(
+                    full_path,
+                    contents.clone(),
+                )));
+            }
+            codex_apply_patch::Hunk::DeleteFile { path } => {
+                let full_path = cwd.join(path);
+                file_names.push(path.display().to_string());
+                locations.push(ToolCallLocation::new(full_path.clone()));
+                content.push(ToolCallContent::Diff(
+                    Diff::new(full_path, "").old_text("[file deleted]"),
+                ));
+            }
+            codex_apply_patch::Hunk::UpdateFile {
+                path,
+                move_path,
+                chunks,
+            } => {
+                let full_path = cwd.join(path);
+                let dest_path = move_path
+                    .as_ref()
+                    .map(|p| cwd.join(p))
+                    .unwrap_or_else(|| full_path.clone());
+                file_names.push(path.display().to_string());
+                locations.push(ToolCallLocation::new(dest_path.clone()));
+
+                let old_lines: Vec<String> = chunks
+                    .iter()
+                    .flat_map(|c| c.old_lines.iter().cloned())
+                    .collect();
+                let new_lines: Vec<String> = chunks
+                    .iter()
+                    .flat_map(|c| c.new_lines.iter().cloned())
+                    .collect();
+
+                content.push(ToolCallContent::Diff(
+                    Diff::new(dest_path, new_lines.join("\n")).old_text(old_lines.join("\n")),
+                ));
+            }
+        }
+    }
+
+    let title = if file_names.is_empty() {
+        "Apply patch".to_string()
+    } else {
+        format!("Edit {}", file_names.join(", "))
+    };
+
+    let content = limit_inline_edit_content(&locations, content);
+
+    Some((title, locations, content))
+}
+
+fn parse_shell_function_call_for_cwd(
+    cwd: &Path,
+    name: &str,
+    arguments: &str,
+) -> Option<(String, ToolKind, Vec<ToolCallLocation>)> {
+    let (command_vec, workdir): (Vec<String>, Option<String>) = if name == "shell_command" {
+        #[derive(serde::Deserialize)]
+        struct ShellCommandArgs {
+            command: String,
+            #[serde(default)]
+            workdir: Option<String>,
+        }
+        let args: ShellCommandArgs = serde_json::from_str(arguments).ok()?;
+        (
+            vec!["bash".to_string(), "-lc".to_string(), args.command],
+            args.workdir,
+        )
+    } else {
+        #[derive(serde::Deserialize)]
+        struct ShellArgs {
+            command: Vec<String>,
+            #[serde(default)]
+            workdir: Option<String>,
+        }
+        let args: ShellArgs = serde_json::from_str(arguments).ok()?;
+        (args.command, args.workdir)
+    };
+
+    let cwd = workdir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let parsed_cmd = parse_command(&command_vec);
+    let ParseCommandToolCall {
+        title,
+        file_extension: _,
+        terminal_output: _,
+        locations,
+        kind,
+    } = parse_command_tool_call(parsed_cmd, &cwd);
+
+    Some((title, kind, locations))
+}
+
+async fn send_response_item_notification(client: &SessionClient, cwd: &Path, item: &ResponseItem) {
+    match item {
+        ResponseItem::Message { .. } | ResponseItem::Reasoning { .. } => {}
+        ResponseItem::FunctionCall {
+            name,
+            arguments,
+            call_id,
+            ..
+        } => {
+            if matches!(name.as_str(), "shell" | "container.exec" | "shell_command")
+                && let Some((title, kind, locations)) =
+                    parse_shell_function_call_for_cwd(cwd, name, arguments)
+            {
+                client
+                    .send_tool_call(
+                        ToolCall::new(call_id.clone(), title)
+                            .kind(kind)
+                            .status(ToolCallStatus::Completed)
+                            .locations(locations)
+                            .raw_input(serde_json::from_str::<serde_json::Value>(arguments).ok()),
+                    )
+                    .await;
+                return;
+            }
+
+            client
+                .send_completed_tool_call(
+                    call_id.clone(),
+                    name.clone(),
+                    ToolKind::Other,
+                    serde_json::from_str(arguments).ok(),
+                )
+                .await;
+        }
+        ResponseItem::FunctionCallOutput { call_id, output } => {
+            client
+                .send_tool_call_completed(call_id.clone(), serde_json::to_value(output).ok())
+                .await;
+        }
+        ResponseItem::LocalShellCall {
+            call_id: Some(call_id),
+            action,
+            status,
+            ..
+        } => {
+            let codex_protocol::models::LocalShellAction::Exec(exec) = action;
+            let working_dir = exec
+                .working_directory
+                .as_ref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| cwd.to_path_buf());
+            let parsed_cmd = parse_command(&exec.command);
+            let ParseCommandToolCall {
+                title,
+                file_extension: _,
+                terminal_output: _,
+                locations,
+                kind,
+            } = parse_command_tool_call(parsed_cmd, &working_dir);
+
+            let tool_status = match status {
+                codex_protocol::models::LocalShellStatus::Completed => ToolCallStatus::Completed,
+                codex_protocol::models::LocalShellStatus::InProgress
+                | codex_protocol::models::LocalShellStatus::Incomplete => ToolCallStatus::Failed,
+            };
+            client
+                .send_tool_call(
+                    ToolCall::new(call_id.clone(), title)
+                        .kind(kind)
+                        .status(tool_status)
+                        .locations(locations),
+                )
+                .await;
+        }
+        ResponseItem::CustomToolCall {
+            name,
+            input,
+            call_id,
+            ..
+        } => {
+            if name == "apply_patch"
+                && let Some((title, locations, content)) =
+                    parse_apply_patch_call_for_cwd(cwd, input)
+            {
+                client
+                    .send_tool_call(
+                        ToolCall::new(call_id.clone(), title)
+                            .kind(ToolKind::Edit)
+                            .status(ToolCallStatus::InProgress)
+                            .locations(locations)
+                            .content(content)
+                            .raw_input(serde_json::from_str::<serde_json::Value>(input).ok()),
+                    )
+                    .await;
+                return;
+            }
+
+            client
+                .send_completed_tool_call(
+                    call_id.clone(),
+                    name.clone(),
+                    ToolKind::Other,
+                    serde_json::from_str(input).ok(),
+                )
+                .await;
+        }
+        ResponseItem::CustomToolCallOutput { call_id, output } => {
+            client
+                .send_tool_call_completed(call_id.clone(), Some(serde_json::json!(output)))
+                .await;
+        }
+        ResponseItem::WebSearchCall { id, action, .. } => {
+            let (title, call_id) = if let Some(action) = action {
+                web_search_action_to_title_and_id(id, action)
+            } else {
+                ("Web Search".into(), generate_fallback_id("web_search"))
+            };
+            client
+                .send_tool_call(
+                    ToolCall::new(call_id, title)
+                        .kind(ToolKind::Search)
+                        .status(ToolCallStatus::Completed),
+                )
+                .await;
+        }
+        _ => {}
+    }
+}
+
+fn summarize_inline_edit_raw_payload(
+    phase: &'static str,
+    locations: &[ToolCallLocation],
+    content: &[ToolCallContent],
+    raw_payload: serde_json::Value,
+) -> serde_json::Value {
+    let Some(metadata) = oversized_inline_edit_payload_metadata(locations, content) else {
+        return raw_payload;
+    };
+
+    json!({
+        "omitted": true,
+        "reason": "inline_edit_payload_too_large_for_acp",
+        "phase": phase,
+        "fileCount": metadata.file_count,
+        "approxInlineDiffChars": metadata.inline_bytes,
+    })
+}
 struct PromptState {
     submission_id: String,
     active_commands: HashMap<String, ActiveCommand>,
@@ -1019,6 +1335,27 @@ impl PromptState {
             }
 
             // Ignore these events
+            EventMsg::RawResponseItem(raw_response_item) => {
+                match &raw_response_item.item {
+                    ResponseItem::FunctionCallOutput { call_id, output } => {
+                        client
+                            .send_tool_call_completed(
+                                call_id.clone(),
+                                serde_json::to_value(output).ok(),
+                            )
+                            .await;
+                    }
+                    ResponseItem::CustomToolCallOutput { call_id, output } => {
+                        client
+                            .send_tool_call_completed(
+                                call_id.clone(),
+                                Some(serde_json::json!(output)),
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
             EventMsg::ImageGenerationBegin(..)
             | EventMsg::ImageGenerationEnd(..)
             | EventMsg::AgentReasoningRawContent(..)
@@ -1034,7 +1371,6 @@ impl PromptState {
             | EventMsg::AgentMessageDelta(..)
             | EventMsg::AgentReasoningDelta(..)
             | EventMsg::AgentReasoningRawContentDelta(..)
-            | EventMsg::RawResponseItem(..)
             | EventMsg::SessionConfigured(..)
             // TODO: Subagent UI?
             | EventMsg::CollabAgentSpawnBegin(..)
@@ -3042,276 +3378,10 @@ impl<A: Auth> ThreadActor<A> {
         }
     }
 
-    /// Parse apply_patch call input to extract patch content for display.
-    /// Returns (title, locations, content) if successful.
-    /// For CustomToolCall, the input is the patch string directly.
-    fn parse_apply_patch_call(
-        &self,
-        input: &str,
-    ) -> Option<(String, Vec<ToolCallLocation>, Vec<ToolCallContent>)> {
-        // Try to parse the patch using codex-apply-patch parser
-        let parsed = parse_patch(input).ok()?;
-
-        let mut locations = Vec::new();
-        let mut file_names = Vec::new();
-        let mut content = Vec::new();
-
-        for hunk in &parsed.hunks {
-            match hunk {
-                codex_apply_patch::Hunk::AddFile { path, contents } => {
-                    let full_path = self.config.cwd.join(path);
-                    file_names.push(path.display().to_string());
-                    locations.push(ToolCallLocation::new(full_path.clone()));
-                    // New file: no old_text, new_text is the contents
-                    content.push(ToolCallContent::Diff(Diff::new(
-                        full_path,
-                        contents.clone(),
-                    )));
-                }
-                codex_apply_patch::Hunk::DeleteFile { path } => {
-                    let full_path = self.config.cwd.join(path);
-                    file_names.push(path.display().to_string());
-                    locations.push(ToolCallLocation::new(full_path.clone()));
-                    // Delete file: old_text would be original content, new_text is empty
-                    content.push(ToolCallContent::Diff(
-                        Diff::new(full_path, "").old_text("[file deleted]"),
-                    ));
-                }
-                codex_apply_patch::Hunk::UpdateFile {
-                    path,
-                    move_path,
-                    chunks,
-                } => {
-                    let full_path = self.config.cwd.join(path);
-                    let dest_path = move_path
-                        .as_ref()
-                        .map(|p| self.config.cwd.join(p))
-                        .unwrap_or_else(|| full_path.clone());
-                    file_names.push(path.display().to_string());
-                    locations.push(ToolCallLocation::new(dest_path.clone()));
-
-                    // Build old and new text from chunks
-                    let old_lines: Vec<String> = chunks
-                        .iter()
-                        .flat_map(|c| c.old_lines.iter().cloned())
-                        .collect();
-                    let new_lines: Vec<String> = chunks
-                        .iter()
-                        .flat_map(|c| c.new_lines.iter().cloned())
-                        .collect();
-
-                    content.push(ToolCallContent::Diff(
-                        Diff::new(dest_path, new_lines.join("\n")).old_text(old_lines.join("\n")),
-                    ));
-                }
-            }
-        }
-
-        let title = if file_names.is_empty() {
-            "Apply patch".to_string()
-        } else {
-            format!("Edit {}", file_names.join(", "))
-        };
-
-        Some((title, locations, content))
-    }
-
-    /// Parse shell function call arguments to extract command info for rich display.
-    /// Returns (title, kind, locations) if successful.
-    ///
-    /// Handles both:
-    /// - `shell` / `container.exec`: `command` is `Vec<String>`
-    /// - `shell_command`: `command` is a `String` (shell script)
-    fn parse_shell_function_call(
-        &self,
-        name: &str,
-        arguments: &str,
-    ) -> Option<(String, ToolKind, Vec<ToolCallLocation>)> {
-        // Extract command and workdir based on tool type
-        let (command_vec, workdir): (Vec<String>, Option<String>) = if name == "shell_command" {
-            // shell_command: command is a string (shell script)
-            #[derive(serde::Deserialize)]
-            struct ShellCommandArgs {
-                command: String,
-                #[serde(default)]
-                workdir: Option<String>,
-            }
-            let args: ShellCommandArgs = serde_json::from_str(arguments).ok()?;
-            // Wrap in bash -lc for parsing
-            (
-                vec!["bash".to_string(), "-lc".to_string(), args.command],
-                args.workdir,
-            )
-        } else {
-            // shell / container.exec: command is Vec<String>
-            #[derive(serde::Deserialize)]
-            struct ShellArgs {
-                command: Vec<String>,
-                #[serde(default)]
-                workdir: Option<String>,
-            }
-            let args: ShellArgs = serde_json::from_str(arguments).ok()?;
-            (args.command, args.workdir)
-        };
-
-        let cwd = workdir
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.config.cwd.clone());
-
-        let parsed_cmd = parse_command(&command_vec);
-        let ParseCommandToolCall {
-            title,
-            file_extension: _,
-            terminal_output: _,
-            locations,
-            kind,
-        } = parse_command_tool_call(parsed_cmd, &cwd);
-
-        Some((title, kind, locations))
-    }
-
     /// Convert and send a single ResponseItem as ACP notification(s) during replay.
     /// Only handles tool calls - messages/reasoning are handled via EventMsg.
     async fn replay_response_item(&self, item: &ResponseItem) {
-        match item {
-            // Skip Message and Reasoning - these are handled via EventMsg
-            ResponseItem::Message { .. } | ResponseItem::Reasoning { .. } => {}
-            ResponseItem::FunctionCall {
-                name,
-                arguments,
-                call_id,
-                ..
-            } => {
-                // Check if this is a shell command - parse it like we do for LocalShellCall
-                if matches!(name.as_str(), "shell" | "container.exec" | "shell_command")
-                    && let Some((title, kind, locations)) =
-                        self.parse_shell_function_call(name, arguments)
-                {
-                    self.client
-                        .send_tool_call(
-                            ToolCall::new(call_id.clone(), title)
-                                .kind(kind)
-                                .status(ToolCallStatus::Completed)
-                                .locations(locations)
-                                .raw_input(
-                                    serde_json::from_str::<serde_json::Value>(arguments).ok(),
-                                ),
-                        )
-                        .await;
-                    return;
-                }
-
-                // Fall through to generic function call handling
-                self.client
-                    .send_completed_tool_call(
-                        call_id.clone(),
-                        name.clone(),
-                        ToolKind::Other,
-                        serde_json::from_str(arguments).ok(),
-                    )
-                    .await;
-            }
-            ResponseItem::FunctionCallOutput { call_id, output } => {
-                self.client
-                    .send_tool_call_completed(call_id.clone(), serde_json::to_value(output).ok())
-                    .await;
-            }
-            ResponseItem::LocalShellCall {
-                call_id: Some(call_id),
-                action,
-                status,
-                ..
-            } => {
-                let codex_protocol::models::LocalShellAction::Exec(exec) = action;
-                let cwd = exec
-                    .working_directory
-                    .as_ref()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.config.cwd.clone());
-
-                // Parse the command to get rich info like the live event handler does
-                let parsed_cmd = parse_command(&exec.command);
-                let ParseCommandToolCall {
-                    title,
-                    file_extension: _,
-                    terminal_output: _,
-                    locations,
-                    kind,
-                } = parse_command_tool_call(parsed_cmd, &cwd);
-
-                let tool_status = match status {
-                    codex_protocol::models::LocalShellStatus::Completed => {
-                        ToolCallStatus::Completed
-                    }
-                    codex_protocol::models::LocalShellStatus::InProgress
-                    | codex_protocol::models::LocalShellStatus::Incomplete => {
-                        ToolCallStatus::Failed
-                    }
-                };
-                self.client
-                    .send_tool_call(
-                        ToolCall::new(call_id.clone(), title)
-                            .kind(kind)
-                            .status(tool_status)
-                            .locations(locations),
-                    )
-                    .await;
-            }
-            ResponseItem::CustomToolCall {
-                name,
-                input,
-                call_id,
-                ..
-            } => {
-                // Check if this is an apply_patch call - show the patch content
-                if name == "apply_patch"
-                    && let Some((title, locations, content)) = self.parse_apply_patch_call(input)
-                {
-                    self.client
-                        .send_tool_call(
-                            ToolCall::new(call_id.clone(), title)
-                                .kind(ToolKind::Edit)
-                                .status(ToolCallStatus::Completed)
-                                .locations(locations)
-                                .content(content)
-                                .raw_input(serde_json::from_str::<serde_json::Value>(input).ok()),
-                        )
-                        .await;
-                    return;
-                }
-
-                // Fall through to generic custom tool call handling
-                self.client
-                    .send_completed_tool_call(
-                        call_id.clone(),
-                        name.clone(),
-                        ToolKind::Other,
-                        serde_json::from_str(input).ok(),
-                    )
-                    .await;
-            }
-            ResponseItem::CustomToolCallOutput { call_id, output } => {
-                self.client
-                    .send_tool_call_completed(call_id.clone(), Some(serde_json::json!(output)))
-                    .await;
-            }
-            ResponseItem::WebSearchCall { id, action, .. } => {
-                let (title, call_id) = if let Some(action) = action {
-                    web_search_action_to_title_and_id(id, action)
-                } else {
-                    ("Web Search".into(), generate_fallback_id("web_search"))
-                };
-                self.client
-                    .send_tool_call(
-                        ToolCall::new(call_id, title)
-                            .kind(ToolKind::Search)
-                            .status(ToolCallStatus::Completed),
-                    )
-                    .await;
-            }
-            // Skip GhostSnapshot, Compaction, Other, LocalShellCall without call_id
-            _ => {}
-        }
+        send_response_item_notification(&self.client, &self.config.cwd, item).await;
     }
 
     async fn handle_event(&mut self, Event { id, msg }: Event) {
@@ -3469,6 +3539,7 @@ mod tests {
     use agent_client_protocol::{RequestPermissionResponse, TextContent};
     use codex_core::{config::ConfigOverrides, test_support::all_model_presets};
     use codex_protocol::config_types::ModeKind;
+    use codex_protocol::protocol::RawResponseItemEvent;
     use tokio::{
         sync::{Mutex, Notify, mpsc::UnboundedSender},
         task::LocalSet,
@@ -4478,6 +4549,145 @@ mod tests {
             begin_ids, end_ids,
             "completed update tool_call_ids should match begin tool_call_ids"
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_replay_history_keeps_apply_patch_in_progress_until_output() -> anyhow::Result<()>
+    {
+        let (_session_id, client, _, message_tx, local_set) = setup(vec![]).await?;
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+
+        let call_id = "call-apply".to_string();
+        let tool_call_id = ToolCallId::new(call_id.clone());
+        let history = vec![
+            RolloutItem::ResponseItem(ResponseItem::CustomToolCall {
+                id: None,
+                status: None,
+                call_id: call_id.clone(),
+                name: "apply_patch".to_string(),
+                input: [
+                    "*** Begin Patch",
+                    "*** Add File: src/example.rs",
+                    "+fn main() {}",
+                    "*** End Patch",
+                ]
+                .join("\n"),
+            }),
+            RolloutItem::ResponseItem(ResponseItem::CustomToolCallOutput {
+                call_id: call_id.clone(),
+                output: codex_protocol::models::FunctionCallOutputPayload::from_text(
+                    "ok".to_string(),
+                ),
+            }),
+        ];
+
+        message_tx.send(ThreadMessage::ReplayHistory {
+            history,
+            response_tx,
+        })?;
+
+        tokio::try_join!(
+            async {
+                response_rx.await??;
+                drop(message_tx);
+                anyhow::Ok(())
+            },
+            async {
+                local_set.await;
+                anyhow::Ok(())
+            }
+        )?;
+
+        let notifications = client.notifications.lock().unwrap();
+        let tool_call = notifications
+            .iter()
+            .find_map(|notification| match &notification.update {
+                SessionUpdate::ToolCall(tool_call) => Some(tool_call.clone()),
+                _ => None,
+            })
+            .expect("expected replayed apply_patch tool call");
+        let completed_update = notifications
+            .iter()
+            .find_map(|notification| match &notification.update {
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.tool_call_id == tool_call_id
+                        && update.fields.status == Some(ToolCallStatus::Completed) =>
+                {
+                    Some(update.clone())
+                }
+                _ => None,
+            })
+            .expect("expected replayed apply_patch completion update");
+
+        assert_eq!(tool_call.tool_call_id, tool_call_id);
+        assert_eq!(tool_call.status, ToolCallStatus::InProgress);
+        assert_eq!(tool_call.kind, ToolKind::Edit);
+        assert_eq!(completed_update.tool_call_id, tool_call.tool_call_id);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_live_raw_response_item_completes_apply_patch_tool_call() -> anyhow::Result<()> {
+        let session_id = SessionId::new("test");
+        let client = Arc::new(StubClient::new());
+        let session_client = SessionClient::with_client(session_id, client.clone(), Arc::default());
+        let thread = Arc::new(StubCodexThread::new());
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        let (message_tx, _message_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut prompt_state =
+            PromptState::new("submission-id".to_string(), thread, message_tx, response_tx);
+
+        let call_id = "call-live-apply".to_string();
+        let tool_call_id = ToolCallId::new(call_id.clone());
+
+        prompt_state
+            .handle_event(
+                &session_client,
+                EventMsg::PatchApplyBegin(PatchApplyBeginEvent {
+                    call_id: call_id.clone(),
+                    turn_id: "turn-id".to_string(),
+                    auto_approved: true,
+                    changes: std::collections::HashMap::from([(
+                        PathBuf::from("src/live.rs"),
+                        FileChange::Add {
+                            content: "fn main() {}".to_string(),
+                        },
+                    )]),
+                }),
+            )
+            .await;
+        prompt_state
+            .handle_event(
+                &session_client,
+                EventMsg::RawResponseItem(RawResponseItemEvent {
+                    item: ResponseItem::CustomToolCallOutput {
+                        call_id: call_id.clone(),
+                        output: codex_protocol::models::FunctionCallOutputPayload::from_text(
+                            "ok".to_string(),
+                        ),
+                    },
+                }),
+            )
+            .await;
+
+        let notifications = client.notifications.lock().unwrap();
+        let completed_update = notifications
+            .iter()
+            .find_map(|notification| match &notification.update {
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.tool_call_id == tool_call_id
+                        && update.fields.status == Some(ToolCallStatus::Completed) =>
+                {
+                    Some(update.clone())
+                }
+                _ => None,
+            })
+            .expect("expected live apply_patch completion update");
+
+        assert_eq!(completed_update.tool_call_id, tool_call_id);
 
         Ok(())
     }
