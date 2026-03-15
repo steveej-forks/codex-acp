@@ -75,6 +75,13 @@ use crate::{
 
 static APPROVAL_PRESETS: LazyLock<Vec<ApprovalPreset>> = LazyLock::new(builtin_approval_presets);
 const INIT_COMMAND_PROMPT: &str = include_str!("./prompt_for_init_command.md");
+const MAX_INLINE_EDIT_DIFF_TEXT_BYTES: usize = 12 * 1024;
+
+#[derive(Clone, Copy)]
+struct InlineEditPayloadMetadata {
+    file_count: usize,
+    inline_bytes: usize,
+}
 
 /// Trait for abstracting over the `CodexThread` to make testing easier.
 #[async_trait::async_trait]
@@ -454,6 +461,82 @@ struct ActiveCommand {
     terminal_output: bool,
     output: String,
     file_extension: Option<String>,
+}
+
+fn inline_edit_diff_text_bytes(content: &[ToolCallContent]) -> usize {
+    content
+        .iter()
+        .map(|item| match item {
+            ToolCallContent::Diff(diff) => {
+                diff.old_text.as_deref().map_or(0, str::len) + diff.new_text.len()
+            }
+            ToolCallContent::Content(_) | ToolCallContent::Terminal(_) | _ => 0,
+        })
+        .sum()
+}
+
+fn oversized_inline_edit_payload_metadata(
+    locations: &[ToolCallLocation],
+    content: &[ToolCallContent],
+) -> Option<InlineEditPayloadMetadata> {
+    let inline_bytes = inline_edit_diff_text_bytes(content);
+    if inline_bytes <= MAX_INLINE_EDIT_DIFF_TEXT_BYTES {
+        return None;
+    }
+
+    Some(InlineEditPayloadMetadata {
+        file_count: locations.len(),
+        inline_bytes,
+    })
+}
+
+fn inline_edit_payload_summary_text(metadata: InlineEditPayloadMetadata) -> String {
+    let noun = if metadata.file_count == 1 {
+        "file"
+    } else {
+        "files"
+    };
+
+    format!(
+        "Patch preview omitted because the inline edit payload is too large to send reliably over ACP ({} {noun}, ~{} characters).",
+        metadata.file_count, metadata.inline_bytes
+    )
+}
+
+fn limit_inline_edit_content(
+    locations: &[ToolCallLocation],
+    content: Vec<ToolCallContent>,
+) -> Vec<ToolCallContent> {
+    let Some(metadata) = oversized_inline_edit_payload_metadata(locations, &content) else {
+        return content;
+    };
+
+    let mut limited = vec![inline_edit_payload_summary_text(metadata).into()];
+    limited.extend(
+        content
+            .into_iter()
+            .filter(|item| !matches!(item, ToolCallContent::Diff(_))),
+    );
+    limited
+}
+
+fn summarize_inline_edit_raw_payload(
+    phase: &'static str,
+    locations: &[ToolCallLocation],
+    content: &[ToolCallContent],
+    raw_payload: serde_json::Value,
+) -> serde_json::Value {
+    let Some(metadata) = oversized_inline_edit_payload_metadata(locations, content) else {
+        return raw_payload;
+    };
+
+    json!({
+        "omitted": true,
+        "reason": "inline_edit_payload_too_large_for_acp",
+        "phase": phase,
+        "fileCount": metadata.file_count,
+        "approxInlineDiffChars": metadata.inline_bytes,
+    })
 }
 
 struct PromptState {
@@ -1148,6 +1231,9 @@ impl PromptState {
             turn_id: _,
         } = event;
         let (title, locations, content) = extract_tool_call_content_from_changes(changes);
+        let content: Vec<_> = content.chain(reason.map(|r| r.into())).collect();
+        let raw_input =
+            summarize_inline_edit_raw_payload("patch_approval", &locations, &content, raw_input);
         let request_key = patch_request_key(&call_id);
         let options = vec![
             PermissionOption::new("approved", "Yes", PermissionOptionKind::AllowOnce),
@@ -1157,6 +1243,8 @@ impl PromptState {
                 PermissionOptionKind::RejectOnce,
             ),
         ];
+        let content = limit_inline_edit_content(&locations, content);
+
         self.spawn_permission_request(
             client,
             request_key,
@@ -1174,7 +1262,7 @@ impl PromptState {
                     .status(ToolCallStatus::Pending)
                     .title(title)
                     .locations(locations)
-                    .content(content.chain(reason.map(|r| r.into())).collect::<Vec<_>>())
+                    .content(content)
                     .raw_input(raw_input),
             ),
             options,
@@ -1192,6 +1280,10 @@ impl PromptState {
         } = event;
 
         let (title, locations, content) = extract_tool_call_content_from_changes(changes);
+        let content: Vec<_> = content.collect();
+        let raw_input =
+            summarize_inline_edit_raw_payload("patch_apply_begin", &locations, &content, raw_input);
+        let content = limit_inline_edit_content(&locations, content);
 
         client
             .send_tool_call(
@@ -1199,7 +1291,7 @@ impl PromptState {
                     .kind(ToolKind::Edit)
                     .status(ToolCallStatus::InProgress)
                     .locations(locations)
-                    .content(content.collect())
+                    .content(content)
                     .raw_input(raw_input),
             )
             .await;
@@ -1217,11 +1309,19 @@ impl PromptState {
             status,
         } = event;
 
-        let (title, locations, content) = if !changes.is_empty() {
+        let (title, locations, content, raw_output) = if !changes.is_empty() {
             let (title, locations, content) = extract_tool_call_content_from_changes(changes);
-            (Some(title), Some(locations), Some(content.collect()))
+            let content: Vec<_> = content.collect();
+            let raw_output = summarize_inline_edit_raw_payload(
+                "patch_apply_end",
+                &locations,
+                &content,
+                raw_output,
+            );
+            let content = limit_inline_edit_content(&locations, content);
+            (Some(title), Some(locations), Some(content), raw_output)
         } else {
-            (None, None, None)
+            (None, None, None, raw_output)
         };
 
         let status = match status {
@@ -3113,6 +3213,8 @@ impl<A: Auth> ThreadActor<A> {
             format!("Edit {}", file_names.join(", "))
         };
 
+        let content = limit_inline_edit_content(&locations, content);
+
         Some((title, locations, content))
     }
 
@@ -3548,6 +3650,101 @@ mod tests {
         assert_eq!(ops.as_slice(), &[Op::Compact]);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_limit_inline_edit_content_summarizes_large_diffs() {
+        let locations = vec![ToolCallLocation::new(PathBuf::from("/tmp/test.rs"))];
+        let content = vec![
+            ToolCallContent::from(
+                Diff::new(
+                    PathBuf::from("/tmp/test.rs"),
+                    "n".repeat(MAX_INLINE_EDIT_DIFF_TEXT_BYTES),
+                )
+                .old_text("o".repeat(MAX_INLINE_EDIT_DIFF_TEXT_BYTES)),
+            ),
+            ToolCallContent::from("Needs review"),
+        ];
+
+        let limited = limit_inline_edit_content(&locations, content);
+
+        assert_eq!(limited.len(), 2);
+        match &limited[0] {
+            ToolCallContent::Content(content) => match &content.content {
+                ContentBlock::Text(text) => {
+                    assert!(text.text.contains("Patch preview omitted"));
+                }
+                other => panic!("expected text summary, got {other:?}"),
+            },
+            other => panic!("expected summarized content block, got {other:?}"),
+        }
+        match &limited[1] {
+            ToolCallContent::Content(content) => match &content.content {
+                ContentBlock::Text(text) => assert_eq!(text.text, "Needs review"),
+                other => panic!("expected trailing text content, got {other:?}"),
+            },
+            other => panic!("expected preserved text block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_limit_inline_edit_content_keeps_small_diffs() {
+        let locations = vec![ToolCallLocation::new(PathBuf::from("/tmp/test.rs"))];
+        let content = vec![ToolCallContent::from(
+            Diff::new(PathBuf::from("/tmp/test.rs"), "new").old_text("old"),
+        )];
+
+        let limited = limit_inline_edit_content(&locations, content.clone());
+
+        assert_eq!(limited, content);
+    }
+
+    #[test]
+    fn test_summarize_inline_edit_raw_payload_summarizes_large_diffs() {
+        let locations = vec![ToolCallLocation::new(PathBuf::from("/tmp/test.rs"))];
+        let content = vec![ToolCallContent::from(
+            Diff::new(
+                PathBuf::from("/tmp/test.rs"),
+                "n".repeat(MAX_INLINE_EDIT_DIFF_TEXT_BYTES),
+            )
+            .old_text("o".repeat(MAX_INLINE_EDIT_DIFF_TEXT_BYTES)),
+        )];
+
+        let summarized = summarize_inline_edit_raw_payload(
+            "patch_apply_begin",
+            &locations,
+            &content,
+            json!({ "changes": "original" }),
+        );
+
+        assert_eq!(
+            summarized,
+            json!({
+                "omitted": true,
+                "reason": "inline_edit_payload_too_large_for_acp",
+                "phase": "patch_apply_begin",
+                "fileCount": 1,
+                "approxInlineDiffChars": MAX_INLINE_EDIT_DIFF_TEXT_BYTES * 2,
+            })
+        );
+    }
+
+    #[test]
+    fn test_summarize_inline_edit_raw_payload_keeps_small_diffs() {
+        let locations = vec![ToolCallLocation::new(PathBuf::from("/tmp/test.rs"))];
+        let content = vec![ToolCallContent::from(
+            Diff::new(PathBuf::from("/tmp/test.rs"), "new").old_text("old"),
+        )];
+        let raw_payload = json!({ "changes": "original" });
+
+        let summarized = summarize_inline_edit_raw_payload(
+            "patch_apply_begin",
+            &locations,
+            &content,
+            raw_payload.clone(),
+        );
+
+        assert_eq!(summarized, raw_payload);
     }
 
     #[tokio::test]
