@@ -54,3 +54,14 @@ unused = "warn"
 [patch.crates-io]
 tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "132f5b39c862e3a970f731d709608b3e6276d5f6" }
 tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "9200079d3b54a1ff51072e24d81fd354f085156f" }
+
+[patch."https://github.com/zed-industries/codex"]
+codex-apply-patch = { path = "../codex/codex-rs/apply-patch" }
+codex-arg0 = { path = "../codex/codex-rs/arg0" }
+codex-core = { path = "../codex/codex-rs/core" }
+codex-login = { path = "../codex/codex-rs/login" }
+codex-mcp-server = { path = "../codex/codex-rs/mcp-server" }
+codex-protocol = { path = "../codex/codex-rs/protocol" }
+codex-shell-command = { path = "../codex/codex-rs/shell-command" }
+codex-utils-approval-presets = { path = "../codex/codex-rs/utils/approval-presets" }
+codex-utils-cli = { path = "../codex/codex-rs/utils/cli" }
