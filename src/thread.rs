@@ -496,131 +496,11 @@ fn oversized_inline_edit_payload_metadata(
     })
 }
 
-fn inline_edit_payload_summary_text(metadata: InlineEditPayloadMetadata) -> String {
-    let noun = if metadata.file_count == 1 {
-        "file"
-    } else {
-        "files"
-    };
-
-    format!(
-        "Patch preview truncated because the inline edit payload is too large to send reliably over ACP ({} {noun}, ~{} characters).",
-        metadata.file_count, metadata.inline_bytes
-    )
-}
-
-fn truncate_preview_text_by_chars(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-
-    let marker = "\n... [diff preview truncated] ...\n";
-    if max_bytes <= marker.len() + 2 {
-        return text.chars().take(max_bytes).collect();
-    }
-
-    let remaining = max_bytes - marker.len();
-    let head_budget = remaining * 2 / 3;
-    let tail_budget = remaining - head_budget;
-
-    let head = text
-        .char_indices()
-        .take_while(|(idx, _)| *idx < head_budget)
-        .map(|(_, ch)| ch)
-        .collect::<String>();
-    let tail_chars = text.chars().count();
-    let tail = text
-        .chars()
-        .skip(tail_chars.saturating_sub(tail_budget))
-        .collect::<String>();
-
-    format!("{head}{marker}{tail}")
-}
-
-fn truncate_preview_text(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-
-    let marker = "\n... [diff preview truncated] ...\n";
-    if max_bytes <= marker.len() + 2 {
-        return truncate_preview_text_by_chars(text, max_bytes);
-    }
-
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    if lines.len() <= 1 {
-        return truncate_preview_text_by_chars(text, max_bytes);
-    }
-
-    let remaining = max_bytes - marker.len();
-    let head_budget = remaining * 2 / 3;
-    let tail_budget = remaining - head_budget;
-
-    let mut head = String::new();
-    let mut head_end = 0;
-    while head_end < lines.len() && head.len() + lines[head_end].len() <= head_budget {
-        head.push_str(lines[head_end]);
-        head_end += 1;
-    }
-
-    let mut tail = Vec::new();
-    let mut tail_start = lines.len();
-    let mut tail_len = 0;
-    while tail_start > head_end && tail_len + lines[tail_start - 1].len() <= tail_budget {
-        tail_start -= 1;
-        tail_len += lines[tail_start].len();
-        tail.push(lines[tail_start]);
-    }
-
-    if head.is_empty() || tail.is_empty() {
-        return truncate_preview_text_by_chars(text, max_bytes);
-    }
-
-    tail.reverse();
-    format!("{head}{marker}{}", tail.concat())
-}
-
-fn truncate_diff_preview(diff: Diff, max_bytes: usize) -> Diff {
-    let old_budget = diff.old_text.as_ref().map_or(0, |_| max_bytes / 2);
-    let new_budget = if diff.old_text.is_some() {
-        max_bytes.saturating_sub(old_budget)
-    } else {
-        max_bytes
-    };
-
-    let mut truncated = Diff::new(
-        diff.path.clone(),
-        truncate_preview_text(&diff.new_text, new_budget),
-    );
-    if let Some(old_text) = diff.old_text {
-        truncated = truncated.old_text(truncate_preview_text(&old_text, old_budget));
-    }
-    truncated
-}
-
 fn limit_inline_edit_content(
-    locations: &[ToolCallLocation],
+    _locations: &[ToolCallLocation],
     content: Vec<ToolCallContent>,
 ) -> Vec<ToolCallContent> {
-    let Some(metadata) = oversized_inline_edit_payload_metadata(locations, &content) else {
-        return content;
-    };
-
-    let diff_count = content
-        .iter()
-        .filter(|item| matches!(item, ToolCallContent::Diff(_)))
-        .count()
-        .max(1);
-    let per_diff_budget = (MAX_INLINE_EDIT_DIFF_TEXT_BYTES / diff_count).max(1024);
-
-    let mut limited = vec![inline_edit_payload_summary_text(metadata).into()];
-    limited.extend(content.into_iter().map(|item| match item {
-        ToolCallContent::Diff(diff) => {
-            ToolCallContent::Diff(truncate_diff_preview(diff, per_diff_budget))
-        }
-        other => other,
-    }));
-    limited
+    content
 }
 
 fn parse_apply_patch_call_for_cwd(
@@ -3769,21 +3649,118 @@ fn extract_tool_call_content_from_changes(
             changes.keys().map(|p| p.display().to_string()).join(", ")
         ),
         changes.keys().map(ToolCallLocation::new).collect(),
-        changes.into_iter().map(|(path, change)| {
-            ToolCallContent::Diff(match change {
-                codex_protocol::protocol::FileChange::Add { content } => Diff::new(path, content),
-                codex_protocol::protocol::FileChange::Delete { content } => {
-                    Diff::new(path, String::new()).old_text(content)
-                }
-                codex_protocol::protocol::FileChange::Update {
-                    unified_diff: _,
-                    move_path,
-                    old_content,
-                    new_content,
-                } => Diff::new(move_path.unwrap_or(path), new_content).old_text(old_content),
-            })
-        }),
+        changes
+            .into_iter()
+            .flat_map(|(path, change)| extract_change_diffs(path, change).into_iter()),
     )
+}
+
+fn extract_change_diffs(path: PathBuf, change: FileChange) -> Vec<ToolCallContent> {
+    match change {
+        codex_protocol::protocol::FileChange::Add { content } => {
+            vec![ToolCallContent::Diff(Diff::new(path, content))]
+        }
+        codex_protocol::protocol::FileChange::Delete { content } => {
+            vec![ToolCallContent::Diff(
+                Diff::new(path, String::new()).old_text(content),
+            )]
+        }
+        codex_protocol::protocol::FileChange::Update {
+            unified_diff,
+            move_path,
+            old_content,
+            new_content,
+        } => {
+            let review_path = move_path.unwrap_or_else(|| path.clone());
+            let diffs = update_change_diffs(&unified_diff)
+                .into_iter()
+                .map(|(old_text, new_text)| {
+                    ToolCallContent::Diff(
+                        Diff::new(review_path.clone(), new_text).old_text(old_text),
+                    )
+                })
+                .collect::<Vec<_>>();
+
+            if diffs.is_empty() {
+                vec![ToolCallContent::Diff(
+                    Diff::new(review_path, new_content).old_text(old_content),
+                )]
+            } else {
+                diffs
+            }
+        }
+    }
+}
+
+fn update_change_diffs(unified_diff: &str) -> Vec<(String, String)> {
+    let mut diffs = Vec::new();
+    let mut current_header: Option<&str> = None;
+    let mut old_text = String::new();
+    let mut new_text = String::new();
+
+    let mut flush_current = |header: Option<&str>, old_text: &mut String, new_text: &mut String| {
+        if old_text.is_empty() && new_text.is_empty() {
+            return;
+        }
+
+        let header = header.unwrap_or("@@");
+        let mut rendered_old = String::new();
+        let mut rendered_new = String::new();
+        rendered_old.push_str(header);
+        rendered_old.push('\n');
+        rendered_new.push_str(header);
+        rendered_new.push('\n');
+        rendered_old.push_str(old_text);
+        rendered_new.push_str(new_text);
+        diffs.push((rendered_old, rendered_new));
+        old_text.clear();
+        new_text.clear();
+    };
+
+    for line in unified_diff.lines() {
+        if line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("diff --git ")
+            || line.starts_with("index ")
+        {
+            continue;
+        }
+
+        if line.starts_with("@@") {
+            flush_current(current_header, &mut old_text, &mut new_text);
+            current_header = Some(line);
+            continue;
+        }
+
+        let mut push_both = |text: &str| {
+            old_text.push_str(text);
+            old_text.push('\n');
+            new_text.push_str(text);
+            new_text.push('\n');
+        };
+
+        if let Some(rest) = line.strip_prefix(' ') {
+            push_both(rest);
+        } else if let Some(rest) = line.strip_prefix('-') {
+            old_text.push_str(rest);
+            old_text.push('\n');
+        } else if let Some(rest) = line.strip_prefix('+') {
+            new_text.push_str(rest);
+            new_text.push('\n');
+        } else if line == r"\ No newline at end of file" {
+            continue;
+        } else {
+            push_both(line);
+        }
+    }
+
+    flush_current(current_header, &mut old_text, &mut new_text);
+
+    if diffs.is_empty() && !unified_diff.trim().is_empty() {
+        vec![(format!("{unified_diff}\n"), format!("{unified_diff}\n"))]
+    } else {
+        diffs
+    }
 }
 
 /// Extract title and call_id from a WebSearchAction (used for replay)
@@ -3933,7 +3910,7 @@ mod tests {
     }
 
     #[test]
-    fn test_limit_inline_edit_content_truncates_large_diffs() {
+    fn test_limit_inline_edit_content_keeps_large_diffs_for_review() {
         let locations = vec![ToolCallLocation::new(PathBuf::from("/tmp/test.rs"))];
         let content = vec![
             ToolCallContent::from(
@@ -3948,28 +3925,18 @@ mod tests {
 
         let limited = limit_inline_edit_content(&locations, content);
 
-        assert_eq!(limited.len(), 3);
+        assert_eq!(limited.len(), 2);
         match &limited[0] {
-            ToolCallContent::Content(content) => match &content.content {
-                ContentBlock::Text(text) => {
-                    assert!(text.text.contains("Patch preview truncated"));
-                }
-                other => panic!("expected text summary, got {other:?}"),
-            },
-            other => panic!("expected summarized content block, got {other:?}"),
-        }
-        match &limited[1] {
             ToolCallContent::Diff(diff) => {
-                assert!(diff.new_text.contains("[diff preview truncated]"));
-                assert!(
-                    diff.old_text
-                        .as_ref()
-                        .is_some_and(|text| text.contains("[diff preview truncated]"))
+                assert_eq!(diff.new_text.len(), MAX_INLINE_EDIT_DIFF_TEXT_BYTES);
+                assert_eq!(
+                    diff.old_text.as_ref().expect("expected old_text").len(),
+                    MAX_INLINE_EDIT_DIFF_TEXT_BYTES
                 );
             }
-            other => panic!("expected preserved truncated diff, got {other:?}"),
+            other => panic!("expected preserved diff, got {other:?}"),
         }
-        match &limited[2] {
+        match &limited[1] {
             ToolCallContent::Content(content) => match &content.content {
                 ContentBlock::Text(text) => assert_eq!(text.text, "Needs review"),
                 other => panic!("expected trailing text content, got {other:?}"),
@@ -3979,7 +3946,7 @@ mod tests {
     }
 
     #[test]
-    fn test_limit_inline_edit_content_preserves_line_structure_when_truncating() {
+    fn test_limit_inline_edit_content_preserves_large_line_structured_diffs() {
         let locations = vec![ToolCallLocation::new(PathBuf::from("/tmp/test.rs"))];
         let old_text = (0..2000)
             .map(|idx| format!("old-line-{idx:04}\n"))
@@ -3993,31 +3960,22 @@ mod tests {
 
         let limited = limit_inline_edit_content(&locations, content);
 
-        let ToolCallContent::Diff(diff) = &limited[1] else {
-            panic!("expected preserved truncated diff");
+        let ToolCallContent::Diff(diff) = &limited[0] else {
+            panic!("expected preserved diff");
         };
 
-        let marker = "... [diff preview truncated] ...";
-        for text in [
-            &diff.new_text,
+        assert_eq!(
+            diff.new_text,
+            (0..2000)
+                .map(|idx| format!("new-line-{idx:04}\n"))
+                .collect::<String>()
+        );
+        assert_eq!(
             diff.old_text.as_ref().expect("expected old_text"),
-        ] {
-            let lines = text.lines().collect::<Vec<_>>();
-            assert!(lines.contains(&marker), "expected truncation marker line");
-            assert!(
-                lines
-                    .iter()
-                    .any(|line| line.starts_with("new-line-") || line.starts_with("old-line-"))
-            );
-            assert!(
-                lines
-                    .iter()
-                    .filter(|line| line.starts_with("new-line-") || line.starts_with("old-line-"))
-                    .all(|line| line.len() == "new-line-0000".len()
-                        || line.len() == "old-line-0000".len()),
-                "expected truncated preview to keep full line-shaped records"
-            );
-        }
+            &(0..2000)
+                .map(|idx| format!("old-line-{idx:04}\n"))
+                .collect::<String>()
+        );
     }
 
     #[test]
@@ -4030,6 +3988,69 @@ mod tests {
         let limited = limit_inline_edit_content(&locations, content.clone());
 
         assert_eq!(limited, content);
+    }
+
+    #[test]
+    fn test_extract_change_diffs_uses_unified_diff_hunks_for_updates() {
+        let contents = "context line\n".repeat(512);
+        let diffs = extract_change_diffs(
+            PathBuf::from("/tmp/test.rs"),
+            FileChange::Update {
+                unified_diff: "@@ -10,3 +10,3 @@ fn demo()\n context line\n-old value\n+new value\n context line\n".to_string(),
+                move_path: None,
+                old_content: format!("{contents}old value\n{contents}"),
+                new_content: format!("{contents}new value\n{contents}"),
+            },
+        );
+
+        assert_eq!(diffs.len(), 1);
+        let ToolCallContent::Diff(diff) = &diffs[0] else {
+            panic!("expected diff content");
+        };
+        let old_text = diff.old_text.as_ref().expect("expected old_text");
+        assert!(old_text.contains("@@ -10,3 +10,3 @@ fn demo()"));
+        assert!(old_text.contains("old value"));
+        assert!(diff.new_text.contains("new value"));
+        assert!(!old_text.contains(&contents));
+        assert!(!diff.new_text.contains(&contents));
+    }
+
+    #[test]
+    fn test_extract_change_diffs_preserves_multiple_update_hunks() {
+        let diffs = extract_change_diffs(
+            PathBuf::from("/tmp/test.rs"),
+            FileChange::Update {
+                unified_diff: "@@ -1,2 +1,2 @@\n-old one\n+new one\n keep\n@@ -20,2 +20,2 @@\n-old two\n+new two\n keep\n".to_string(),
+                move_path: Some(PathBuf::from("/tmp/renamed.rs")),
+                old_content: "unused old".to_string(),
+                new_content: "unused new".to_string(),
+            },
+        );
+
+        assert_eq!(diffs.len(), 2);
+        let ToolCallContent::Diff(first) = &diffs[0] else {
+            panic!("expected first diff");
+        };
+        let ToolCallContent::Diff(second) = &diffs[1] else {
+            panic!("expected second diff");
+        };
+
+        assert_eq!(first.path, PathBuf::from("/tmp/renamed.rs"));
+        assert_eq!(second.path, PathBuf::from("/tmp/renamed.rs"));
+        assert!(
+            first
+                .old_text
+                .as_ref()
+                .is_some_and(|text| text.contains("@@ -1,2 +1,2 @@"))
+        );
+        assert!(
+            second
+                .old_text
+                .as_ref()
+                .is_some_and(|text| text.contains("@@ -20,2 +20,2 @@"))
+        );
+        assert!(first.new_text.contains("new one"));
+        assert!(second.new_text.contains("new two"));
     }
 
     #[test]
