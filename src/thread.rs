@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::DerefMut,
     path::{Path, PathBuf},
     rc::Rc,
@@ -369,6 +369,10 @@ fn permissions_request_key(call_id: &str) -> String {
     format!("permissions:{call_id}")
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "PromptState holds turn-local ACP session state and is not performance-critical"
+)]
 enum SubmissionState {
     /// Loading custom prompts from the project
     CustomPrompts(CustomPromptsState),
@@ -458,6 +462,8 @@ impl CustomPromptsState {
 
 struct ActiveCommand {
     tool_call_id: ToolCallId,
+    title: String,
+    kind: ToolKind,
     terminal_output: bool,
     output: String,
     file_extension: Option<String>,
@@ -498,9 +504,98 @@ fn inline_edit_payload_summary_text(metadata: InlineEditPayloadMetadata) -> Stri
     };
 
     format!(
-        "Patch preview omitted because the inline edit payload is too large to send reliably over ACP ({} {noun}, ~{} characters).",
+        "Patch preview truncated because the inline edit payload is too large to send reliably over ACP ({} {noun}, ~{} characters).",
         metadata.file_count, metadata.inline_bytes
     )
+}
+
+fn truncate_preview_text_by_chars(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+
+    let marker = "\n... [diff preview truncated] ...\n";
+    if max_bytes <= marker.len() + 2 {
+        return text.chars().take(max_bytes).collect();
+    }
+
+    let remaining = max_bytes - marker.len();
+    let head_budget = remaining * 2 / 3;
+    let tail_budget = remaining - head_budget;
+
+    let head = text
+        .char_indices()
+        .take_while(|(idx, _)| *idx < head_budget)
+        .map(|(_, ch)| ch)
+        .collect::<String>();
+    let tail_chars = text.chars().count();
+    let tail = text
+        .chars()
+        .skip(tail_chars.saturating_sub(tail_budget))
+        .collect::<String>();
+
+    format!("{head}{marker}{tail}")
+}
+
+fn truncate_preview_text(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+
+    let marker = "\n... [diff preview truncated] ...\n";
+    if max_bytes <= marker.len() + 2 {
+        return truncate_preview_text_by_chars(text, max_bytes);
+    }
+
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if lines.len() <= 1 {
+        return truncate_preview_text_by_chars(text, max_bytes);
+    }
+
+    let remaining = max_bytes - marker.len();
+    let head_budget = remaining * 2 / 3;
+    let tail_budget = remaining - head_budget;
+
+    let mut head = String::new();
+    let mut head_end = 0;
+    while head_end < lines.len() && head.len() + lines[head_end].len() <= head_budget {
+        head.push_str(lines[head_end]);
+        head_end += 1;
+    }
+
+    let mut tail = Vec::new();
+    let mut tail_start = lines.len();
+    let mut tail_len = 0;
+    while tail_start > head_end && tail_len + lines[tail_start - 1].len() <= tail_budget {
+        tail_start -= 1;
+        tail_len += lines[tail_start].len();
+        tail.push(lines[tail_start]);
+    }
+
+    if head.is_empty() || tail.is_empty() {
+        return truncate_preview_text_by_chars(text, max_bytes);
+    }
+
+    tail.reverse();
+    format!("{head}{marker}{}", tail.concat())
+}
+
+fn truncate_diff_preview(diff: Diff, max_bytes: usize) -> Diff {
+    let old_budget = diff.old_text.as_ref().map_or(0, |_| max_bytes / 2);
+    let new_budget = if diff.old_text.is_some() {
+        max_bytes.saturating_sub(old_budget)
+    } else {
+        max_bytes
+    };
+
+    let mut truncated = Diff::new(
+        diff.path.clone(),
+        truncate_preview_text(&diff.new_text, new_budget),
+    );
+    if let Some(old_text) = diff.old_text {
+        truncated = truncated.old_text(truncate_preview_text(&old_text, old_budget));
+    }
+    truncated
 }
 
 fn limit_inline_edit_content(
@@ -511,12 +606,20 @@ fn limit_inline_edit_content(
         return content;
     };
 
+    let diff_count = content
+        .iter()
+        .filter(|item| matches!(item, ToolCallContent::Diff(_)))
+        .count()
+        .max(1);
+    let per_diff_budget = (MAX_INLINE_EDIT_DIFF_TEXT_BYTES / diff_count).max(1024);
+
     let mut limited = vec![inline_edit_payload_summary_text(metadata).into()];
-    limited.extend(
-        content
-            .into_iter()
-            .filter(|item| !matches!(item, ToolCallContent::Diff(_))),
-    );
+    limited.extend(content.into_iter().map(|item| match item {
+        ToolCallContent::Diff(diff) => {
+            ToolCallContent::Diff(truncate_diff_preview(diff, per_diff_budget))
+        }
+        other => other,
+    }));
     limited
 }
 
@@ -632,7 +735,12 @@ fn parse_shell_function_call_for_cwd(
     Some((title, kind, locations))
 }
 
-async fn send_response_item_notification(client: &SessionClient, cwd: &Path, item: &ResponseItem) {
+async fn send_response_item_notification(
+    client: &SessionClient,
+    cwd: &Path,
+    item: &ResponseItem,
+    announced_tool_calls: &mut HashSet<ToolCallId>,
+) {
     match item {
         ResponseItem::Message { .. } | ResponseItem::Reasoning { .. } => {}
         ResponseItem::FunctionCall {
@@ -645,6 +753,7 @@ async fn send_response_item_notification(client: &SessionClient, cwd: &Path, ite
                 && let Some((title, kind, locations)) =
                     parse_shell_function_call_for_cwd(cwd, name, arguments)
             {
+                announced_tool_calls.insert(ToolCallId::new(call_id.clone()));
                 client
                     .send_tool_call(
                         ToolCall::new(call_id.clone(), title)
@@ -657,6 +766,7 @@ async fn send_response_item_notification(client: &SessionClient, cwd: &Path, ite
                 return;
             }
 
+            announced_tool_calls.insert(ToolCallId::new(call_id.clone()));
             client
                 .send_completed_tool_call(
                     call_id.clone(),
@@ -667,6 +777,16 @@ async fn send_response_item_notification(client: &SessionClient, cwd: &Path, ite
                 .await;
         }
         ResponseItem::FunctionCallOutput { call_id, output } => {
+            let tool_call_id = ToolCallId::new(call_id.clone());
+            if announced_tool_calls.insert(tool_call_id.clone()) {
+                client
+                    .send_tool_call(
+                        ToolCall::new(tool_call_id, "Tool call")
+                            .kind(ToolKind::Other)
+                            .status(ToolCallStatus::InProgress),
+                    )
+                    .await;
+            }
             client
                 .send_tool_call_completed(call_id.clone(), serde_json::to_value(output).ok())
                 .await;
@@ -697,6 +817,7 @@ async fn send_response_item_notification(client: &SessionClient, cwd: &Path, ite
                 codex_protocol::models::LocalShellStatus::InProgress
                 | codex_protocol::models::LocalShellStatus::Incomplete => ToolCallStatus::Failed,
             };
+            announced_tool_calls.insert(ToolCallId::new(call_id.clone()));
             client
                 .send_tool_call(
                     ToolCall::new(call_id.clone(), title)
@@ -716,6 +837,7 @@ async fn send_response_item_notification(client: &SessionClient, cwd: &Path, ite
                 && let Some((title, locations, content)) =
                     parse_apply_patch_call_for_cwd(cwd, input)
             {
+                announced_tool_calls.insert(ToolCallId::new(call_id.clone()));
                 client
                     .send_tool_call(
                         ToolCall::new(call_id.clone(), title)
@@ -729,6 +851,7 @@ async fn send_response_item_notification(client: &SessionClient, cwd: &Path, ite
                 return;
             }
 
+            announced_tool_calls.insert(ToolCallId::new(call_id.clone()));
             client
                 .send_completed_tool_call(
                     call_id.clone(),
@@ -739,6 +862,16 @@ async fn send_response_item_notification(client: &SessionClient, cwd: &Path, ite
                 .await;
         }
         ResponseItem::CustomToolCallOutput { call_id, output } => {
+            let tool_call_id = ToolCallId::new(call_id.clone());
+            if announced_tool_calls.insert(tool_call_id.clone()) {
+                client
+                    .send_tool_call(
+                        ToolCall::new(tool_call_id, "Tool call")
+                            .kind(ToolKind::Other)
+                            .status(ToolCallStatus::InProgress),
+                    )
+                    .await;
+            }
             client
                 .send_tool_call_completed(call_id.clone(), Some(serde_json::json!(output)))
                 .await;
@@ -749,6 +882,7 @@ async fn send_response_item_notification(client: &SessionClient, cwd: &Path, ite
             } else {
                 ("Web Search".into(), generate_fallback_id("web_search"))
             };
+            announced_tool_calls.insert(ToolCallId::new(call_id.clone()));
             client
                 .send_tool_call(
                     ToolCall::new(call_id, title)
@@ -784,6 +918,7 @@ struct PromptState {
     submission_id: String,
     active_commands: HashMap<String, ActiveCommand>,
     active_web_search: Option<String>,
+    announced_tool_calls: HashSet<ToolCallId>,
     thread: Arc<dyn CodexThreadImpl>,
     resolution_tx: mpsc::UnboundedSender<ThreadMessage>,
     pending_permission_interactions: HashMap<String, PendingPermissionInteraction>,
@@ -804,6 +939,7 @@ impl PromptState {
             submission_id,
             active_commands: HashMap::new(),
             active_web_search: None,
+            announced_tool_calls: HashSet::new(),
             thread,
             resolution_tx,
             pending_permission_interactions: HashMap::new(),
@@ -824,6 +960,119 @@ impl PromptState {
     fn abort_pending_interactions(&mut self) {
         for (_, interaction) in self.pending_permission_interactions.drain() {
             interaction.task.abort();
+        }
+    }
+
+    fn remember_tool_call(&mut self, tool_call_id: ToolCallId) -> bool {
+        self.announced_tool_calls.insert(tool_call_id)
+    }
+
+    async fn send_tool_call_and_remember(&mut self, client: &SessionClient, tool_call: ToolCall) {
+        self.remember_tool_call(tool_call.tool_call_id.clone());
+        client.send_tool_call(tool_call).await;
+    }
+
+    async fn send_tool_call_if_new(&mut self, client: &SessionClient, tool_call: ToolCall) {
+        if self.remember_tool_call(tool_call.tool_call_id.clone()) {
+            client.send_tool_call(tool_call).await;
+        }
+    }
+
+    async fn ensure_placeholder_tool_call(
+        &mut self,
+        client: &SessionClient,
+        tool_call_id: ToolCallId,
+        title: String,
+        kind: ToolKind,
+    ) {
+        if self.remember_tool_call(tool_call_id.clone()) {
+            client
+                .send_tool_call(
+                    ToolCall::new(tool_call_id, title)
+                        .kind(kind)
+                        .status(ToolCallStatus::InProgress),
+                )
+                .await;
+        }
+    }
+
+    async fn send_tool_call_update_with_placeholder(
+        &mut self,
+        client: &SessionClient,
+        title: String,
+        kind: ToolKind,
+        update: ToolCallUpdate,
+    ) {
+        self.ensure_placeholder_tool_call(client, update.tool_call_id.clone(), title, kind)
+            .await;
+        client.send_tool_call_update(update).await;
+    }
+
+    async fn handle_live_raw_response_item(&mut self, client: &SessionClient, item: ResponseItem) {
+        match item {
+            ResponseItem::FunctionCall {
+                name,
+                arguments,
+                call_id,
+                ..
+            } => {
+                if !matches!(name.as_str(), "shell" | "container.exec" | "shell_command") {
+                    self.send_tool_call_if_new(
+                        client,
+                        ToolCall::new(call_id, format!("Tool: {name}"))
+                            .kind(ToolKind::Other)
+                            .status(ToolCallStatus::InProgress)
+                            .raw_input(serde_json::from_str(&arguments).ok()),
+                    )
+                    .await;
+                }
+            }
+            ResponseItem::FunctionCallOutput { call_id, output } => {
+                self.ensure_placeholder_tool_call(
+                    client,
+                    ToolCallId::new(call_id.clone()),
+                    "Tool call".to_string(),
+                    ToolKind::Other,
+                )
+                .await;
+                client
+                    .send_tool_call_completed(call_id, serde_json::to_value(output).ok())
+                    .await;
+            }
+            ResponseItem::CustomToolCall {
+                name,
+                input,
+                call_id,
+                ..
+            } => {
+                let (title, kind) = if name == "apply_patch" {
+                    ("Apply patch".to_string(), ToolKind::Edit)
+                } else {
+                    (format!("Tool: {name}"), ToolKind::Other)
+                };
+
+                self.send_tool_call_if_new(
+                    client,
+                    ToolCall::new(call_id, title)
+                        .kind(kind)
+                        .status(ToolCallStatus::InProgress)
+                        .raw_input(serde_json::from_str(&input).ok()),
+                )
+                .await;
+            }
+            ResponseItem::CustomToolCallOutput { call_id, output } => {
+                self.ensure_placeholder_tool_call(
+                    client,
+                    ToolCallId::new(call_id.clone()),
+                    "Tool call".to_string(),
+                    ToolKind::Other,
+                )
+                .await;
+                client
+                    .send_tool_call_completed(call_id, Some(serde_json::json!(output)))
+                    .await;
+            }
+            _ => {}
         }
     }
 
@@ -1176,7 +1425,7 @@ impl PromptState {
                     "MCP tool call ended: call_id={call_id}, invocation={} {}, duration={duration:?}",
                     invocation.server, invocation.tool
                 );
-                self.end_mcp_tool_call(client, call_id, result).await;
+                self.end_mcp_tool_call(client, call_id, invocation, result).await;
             }
             EventMsg::ApplyPatchApprovalRequest(event) => {
                 info!(
@@ -1344,25 +1593,8 @@ impl PromptState {
 
             // Ignore these events
             EventMsg::RawResponseItem(raw_response_item) => {
-                match &raw_response_item.item {
-                    ResponseItem::FunctionCallOutput { call_id, output } => {
-                        client
-                            .send_tool_call_completed(
-                                call_id.clone(),
-                                serde_json::to_value(output).ok(),
-                            )
-                            .await;
-                    }
-                    ResponseItem::CustomToolCallOutput { call_id, output } => {
-                        client
-                            .send_tool_call_completed(
-                                call_id.clone(),
-                                Some(serde_json::json!(output)),
-                            )
-                            .await;
-                    }
-                    _ => {}
-                }
+                self.handle_live_raw_response_item(client, raw_response_item.item)
+                    .await;
             }
             EventMsg::ImageGenerationBegin(..)
             | EventMsg::ImageGenerationEnd(..)
@@ -1531,7 +1763,7 @@ impl PromptState {
         Ok(())
     }
 
-    async fn start_patch_apply(&self, client: &SessionClient, event: PatchApplyBeginEvent) {
+    async fn start_patch_apply(&mut self, client: &SessionClient, event: PatchApplyBeginEvent) {
         let raw_input = serde_json::json!(&event);
         let PatchApplyBeginEvent {
             call_id,
@@ -1546,19 +1778,19 @@ impl PromptState {
             summarize_inline_edit_raw_payload("patch_apply_begin", &locations, &content, raw_input);
         let content = limit_inline_edit_content(&locations, content);
 
-        client
-            .send_tool_call(
-                ToolCall::new(call_id, title)
-                    .kind(ToolKind::Edit)
-                    .status(ToolCallStatus::InProgress)
-                    .locations(locations)
-                    .content(content)
-                    .raw_input(raw_input),
-            )
-            .await;
+        self.send_tool_call_and_remember(
+            client,
+            ToolCall::new(call_id, title)
+                .kind(ToolKind::Edit)
+                .status(ToolCallStatus::InProgress)
+                .locations(locations)
+                .content(content)
+                .raw_input(raw_input),
+        )
+        .await;
     }
 
-    async fn end_patch_apply(&self, client: &SessionClient, event: PatchApplyEndEvent) {
+    async fn end_patch_apply(&mut self, client: &SessionClient, event: PatchApplyEndEvent) {
         let raw_output = serde_json::json!(&event);
         let PatchApplyEndEvent {
             call_id,
@@ -1591,53 +1823,57 @@ impl PromptState {
             PatchApplyStatus::Failed | PatchApplyStatus::Declined => ToolCallStatus::Failed,
         };
 
-        client
-            .send_tool_call_update(ToolCallUpdate::new(
-                call_id,
+        self.send_tool_call_update_with_placeholder(
+            client,
+            title.clone().unwrap_or_else(|| "Apply patch".to_string()),
+            ToolKind::Edit,
+            ToolCallUpdate::new(
+                ToolCallId::new(call_id),
                 ToolCallUpdateFields::new()
                     .status(status)
                     .raw_output(raw_output)
                     .title(title)
                     .locations(locations)
                     .content(content),
-            ))
-            .await;
+            ),
+        )
+        .await;
     }
 
     async fn start_dynamic_tool_call(
-        &self,
+        &mut self,
         client: &SessionClient,
         call_id: String,
         tool: String,
         arguments: serde_json::Value,
     ) {
-        client
-            .send_tool_call(
-                ToolCall::new(call_id, format!("Tool: {tool}"))
-                    .status(ToolCallStatus::InProgress)
-                    .raw_input(serde_json::json!(&arguments)),
-            )
-            .await;
+        self.send_tool_call_and_remember(
+            client,
+            ToolCall::new(call_id, format!("Tool: {tool}"))
+                .status(ToolCallStatus::InProgress)
+                .raw_input(serde_json::json!(&arguments)),
+        )
+        .await;
     }
 
     async fn start_mcp_tool_call(
-        &self,
+        &mut self,
         client: &SessionClient,
         call_id: String,
         invocation: McpInvocation,
     ) {
         let title = format!("Tool: {}/{}", invocation.server, invocation.tool);
-        client
-            .send_tool_call(
-                ToolCall::new(call_id, title)
-                    .status(ToolCallStatus::InProgress)
-                    .raw_input(serde_json::json!(&invocation)),
-            )
-            .await;
+        self.send_tool_call_and_remember(
+            client,
+            ToolCall::new(call_id, title)
+                .status(ToolCallStatus::InProgress)
+                .raw_input(serde_json::json!(&invocation)),
+        )
+        .await;
     }
 
     async fn end_dynamic_tool_call(
-        &self,
+        &mut self,
         client: &SessionClient,
         event: DynamicToolCallResponseEvent,
     ) {
@@ -1645,7 +1881,7 @@ impl PromptState {
         let DynamicToolCallResponseEvent {
             call_id,
             turn_id: _,
-            tool: _,
+            tool,
             arguments: _,
             content_items,
             success,
@@ -1653,9 +1889,12 @@ impl PromptState {
             duration: _,
         } = event;
 
-        client
-            .send_tool_call_update(ToolCallUpdate::new(
-                call_id,
+        self.send_tool_call_update_with_placeholder(
+            client,
+            format!("Tool: {tool}"),
+            ToolKind::Other,
+            ToolCallUpdate::new(
+                ToolCallId::new(call_id),
                 ToolCallUpdateFields::new()
                     .status(if success {
                         ToolCallStatus::Completed
@@ -1682,14 +1921,16 @@ impl PromptState {
                             .chain(error.map(|e| ToolCallContent::Content(Content::new(e))))
                             .collect::<Vec<_>>(),
                     ),
-            ))
-            .await;
+            ),
+        )
+        .await;
     }
 
     async fn end_mcp_tool_call(
-        &self,
+        &mut self,
         client: &SessionClient,
         call_id: String,
+        invocation: McpInvocation,
         result: Result<CallToolResult, String>,
     ) {
         let is_error = match result.as_ref() {
@@ -1701,9 +1942,12 @@ impl PromptState {
             Err(err) => serde_json::json!(err),
         };
 
-        client
-            .send_tool_call_update(ToolCallUpdate::new(
-                call_id,
+        self.send_tool_call_update_with_placeholder(
+            client,
+            format!("Tool: {}/{}", invocation.server, invocation.tool),
+            ToolKind::Other,
+            ToolCallUpdate::new(
+                ToolCallId::new(call_id),
                 ToolCallUpdateFields::new()
                     .status(if is_error {
                         ToolCallStatus::Failed
@@ -1723,8 +1967,9 @@ impl PromptState {
                                 .collect()
                         },
                     )),
-            ))
-            .await;
+            ),
+        )
+        .await;
     }
 
     async fn exec_approval(
@@ -1762,8 +2007,10 @@ impl PromptState {
         self.active_commands.insert(
             call_id.clone(),
             ActiveCommand {
-                terminal_output,
                 tool_call_id: tool_call_id.clone(),
+                title: title.clone(),
+                kind,
+                terminal_output,
                 output: String::new(),
                 file_extension,
             },
@@ -1873,6 +2120,8 @@ impl PromptState {
 
         let active_command = ActiveCommand {
             tool_call_id: tool_call_id.clone(),
+            title: title.clone(),
+            kind,
             output: String::new(),
             file_extension,
             terminal_output,
@@ -1893,17 +2142,17 @@ impl PromptState {
 
         self.active_commands.insert(call_id.clone(), active_command);
 
-        client
-            .send_tool_call(
-                ToolCall::new(tool_call_id, title)
-                    .kind(kind)
-                    .status(ToolCallStatus::InProgress)
-                    .locations(locations)
-                    .raw_input(raw_input)
-                    .content(content)
-                    .meta(meta),
-            )
-            .await;
+        self.send_tool_call_and_remember(
+            client,
+            ToolCall::new(tool_call_id, title)
+                .kind(kind)
+                .status(ToolCallStatus::InProgress)
+                .locations(locations)
+                .raw_input(raw_input)
+                .content(content)
+                .meta(meta),
+        )
+        .await;
     }
 
     async fn exec_command_output_delta(
@@ -1917,42 +2166,51 @@ impl PromptState {
             stream: _,
         } = event;
         // Stream output bytes to the display-only terminal via ToolCallUpdate meta.
-        if let Some(active_command) = self.active_commands.get_mut(&call_id) {
-            let data_str = String::from_utf8_lossy(&chunk).to_string();
+        let Some((title, kind, update)) =
+            self.active_commands
+                .get_mut(&call_id)
+                .map(|active_command| {
+                    let data_str = String::from_utf8_lossy(&chunk).to_string();
 
-            let update = if client.supports_terminal_output(active_command) {
-                ToolCallUpdate::new(
-                    active_command.tool_call_id.clone(),
-                    ToolCallUpdateFields::new(),
-                )
-                .meta(Meta::from_iter([(
-                    "terminal_output".to_owned(),
-                    serde_json::json!({
-                        "terminal_id": call_id,
-                        "data": data_str
-                    }),
-                )]))
-            } else {
-                active_command.output.push_str(&data_str);
-                let content = match active_command.file_extension.as_deref() {
-                    Some("md") => active_command.output.clone(),
-                    Some(ext) => format!(
-                        "```{ext}\n{}\n```\n",
-                        active_command.output.trim_end_matches('\n')
-                    ),
-                    None => format!(
-                        "```sh\n{}\n```\n",
-                        active_command.output.trim_end_matches('\n')
-                    ),
-                };
-                ToolCallUpdate::new(
-                    active_command.tool_call_id.clone(),
-                    ToolCallUpdateFields::new().content(vec![content.into()]),
-                )
-            };
+                    let update = if client.supports_terminal_output(active_command) {
+                        ToolCallUpdate::new(
+                            active_command.tool_call_id.clone(),
+                            ToolCallUpdateFields::new(),
+                        )
+                        .meta(Meta::from_iter([(
+                            "terminal_output".to_owned(),
+                            serde_json::json!({
+                                "terminal_id": call_id,
+                                "data": data_str
+                            }),
+                        )]))
+                    } else {
+                        active_command.output.push_str(&data_str);
+                        let content = match active_command.file_extension.as_deref() {
+                            Some("md") => active_command.output.clone(),
+                            Some(ext) => format!(
+                                "```{ext}\n{}\n```\n",
+                                active_command.output.trim_end_matches('\n')
+                            ),
+                            None => format!(
+                                "```sh\n{}\n```\n",
+                                active_command.output.trim_end_matches('\n')
+                            ),
+                        };
+                        ToolCallUpdate::new(
+                            active_command.tool_call_id.clone(),
+                            ToolCallUpdateFields::new().content(vec![content.into()]),
+                        )
+                    };
 
-            client.send_tool_call_update(update).await;
-        }
+                    (active_command.title.clone(), active_command.kind, update)
+                })
+        else {
+            return;
+        };
+
+        self.send_tool_call_update_with_placeholder(client, title, kind, update)
+            .await;
     }
 
     async fn exec_command_end(&mut self, client: &SessionClient, event: ExecCommandEndEvent) {
@@ -1983,28 +2241,30 @@ impl PromptState {
                 ExecCommandStatus::Failed | ExecCommandStatus::Declined => ToolCallStatus::Failed,
             };
 
-            client
-                .send_tool_call_update(
-                    ToolCallUpdate::new(
-                        active_command.tool_call_id.clone(),
-                        ToolCallUpdateFields::new()
-                            .status(status)
-                            .raw_output(raw_output),
-                    )
-                    .meta(
-                        client.supports_terminal_output(&active_command).then(|| {
-                            Meta::from_iter([(
-                                "terminal_exit".into(),
-                                serde_json::json!({
-                                    "terminal_id": call_id,
-                                    "exit_code": exit_code,
-                                    "signal": null
-                                }),
-                            )])
-                        }),
-                    ),
+            self.send_tool_call_update_with_placeholder(
+                client,
+                active_command.title.clone(),
+                active_command.kind,
+                ToolCallUpdate::new(
+                    active_command.tool_call_id.clone(),
+                    ToolCallUpdateFields::new()
+                        .status(status)
+                        .raw_output(raw_output),
                 )
-                .await;
+                .meta(client.supports_terminal_output(&active_command).then(
+                    || {
+                        Meta::from_iter([(
+                            "terminal_exit".into(),
+                            serde_json::json!({
+                                "terminal_id": call_id,
+                                "exit_code": exit_code,
+                                "signal": null
+                            }),
+                        )])
+                    },
+                )),
+            )
+            .await;
         }
     }
 
@@ -2021,51 +2281,62 @@ impl PromptState {
 
         let stdin = format!("\n{stdin}\n");
         // Stream output bytes to the display-only terminal via ToolCallUpdate meta.
-        if let Some(active_command) = self.active_commands.get_mut(&call_id) {
-            let update = if client.supports_terminal_output(active_command) {
-                ToolCallUpdate::new(
-                    active_command.tool_call_id.clone(),
-                    ToolCallUpdateFields::new(),
-                )
-                .meta(Meta::from_iter([(
-                    "terminal_output".to_owned(),
-                    serde_json::json!({
-                        "terminal_id": call_id,
-                        "data": stdin
-                    }),
-                )]))
-            } else {
-                active_command.output.push_str(&stdin);
-                let content = match active_command.file_extension.as_deref() {
-                    Some("md") => active_command.output.clone(),
-                    Some(ext) => format!(
-                        "```{ext}\n{}\n```\n",
-                        active_command.output.trim_end_matches('\n')
-                    ),
-                    None => format!(
-                        "```sh\n{}\n```\n",
-                        active_command.output.trim_end_matches('\n')
-                    ),
-                };
-                ToolCallUpdate::new(
-                    active_command.tool_call_id.clone(),
-                    ToolCallUpdateFields::new().content(vec![content.into()]),
-                )
-            };
+        let Some((title, kind, update)) =
+            self.active_commands
+                .get_mut(&call_id)
+                .map(|active_command| {
+                    let update = if client.supports_terminal_output(active_command) {
+                        ToolCallUpdate::new(
+                            active_command.tool_call_id.clone(),
+                            ToolCallUpdateFields::new(),
+                        )
+                        .meta(Meta::from_iter([(
+                            "terminal_output".to_owned(),
+                            serde_json::json!({
+                                "terminal_id": call_id,
+                                "data": stdin
+                            }),
+                        )]))
+                    } else {
+                        active_command.output.push_str(&stdin);
+                        let content = match active_command.file_extension.as_deref() {
+                            Some("md") => active_command.output.clone(),
+                            Some(ext) => format!(
+                                "```{ext}\n{}\n```\n",
+                                active_command.output.trim_end_matches('\n')
+                            ),
+                            None => format!(
+                                "```sh\n{}\n```\n",
+                                active_command.output.trim_end_matches('\n')
+                            ),
+                        };
+                        ToolCallUpdate::new(
+                            active_command.tool_call_id.clone(),
+                            ToolCallUpdateFields::new().content(vec![content.into()]),
+                        )
+                    };
 
-            client.send_tool_call_update(update).await;
-        }
+                    (active_command.title.clone(), active_command.kind, update)
+                })
+        else {
+            return;
+        };
+
+        self.send_tool_call_update_with_placeholder(client, title, kind, update)
+            .await;
     }
 
     async fn start_web_search(&mut self, client: &SessionClient, call_id: String) {
         self.active_web_search = Some(call_id.clone());
-        client
-            .send_tool_call(ToolCall::new(call_id, "Searching the Web").kind(ToolKind::Fetch))
-            .await;
+        self.send_tool_call_and_remember(
+            client,
+            ToolCall::new(call_id, "Searching the Web").kind(ToolKind::Fetch),
+        )
+        .await;
     }
 
     async fn update_web_search_query(
-        &self,
+        &mut self,
         client: &SessionClient,
         call_id: String,
         query: String,
@@ -2090,9 +2361,12 @@ impl PromptState {
             WebSearchAction::Other => "Web search".to_string(),
         };
 
-        client
-            .send_tool_call_update(ToolCallUpdate::new(
-                call_id,
+        self.send_tool_call_update_with_placeholder(
+            client,
+            title.clone(),
+            ToolKind::Fetch,
+            ToolCallUpdate::new(
+                ToolCallId::new(call_id),
                 ToolCallUpdateFields::new()
                     .status(ToolCallStatus::InProgress)
                     .title(title)
@@ -2100,18 +2374,23 @@ impl PromptState {
                         "query": query,
                         "action": action
                     })),
-            ))
-            .await;
+            ),
+        )
+        .await;
     }
 
     async fn complete_web_search(&mut self, client: &SessionClient) {
         if let Some(call_id) = self.active_web_search.take() {
-            client
-                .send_tool_call_update(ToolCallUpdate::new(
-                    call_id,
+            self.send_tool_call_update_with_placeholder(
+                client,
+                "Searching the Web".to_string(),
+                ToolKind::Fetch,
+                ToolCallUpdate::new(
+                    ToolCallId::new(call_id),
                     ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
-                ))
-                .await;
+                ),
+            )
+            .await;
         }
     }
 
@@ -3364,13 +3643,15 @@ impl<A: Auth> ThreadActor<A> {
     /// - `EventMsg` for user/agent messages and reasoning (like the TUI does)
     /// - `ResponseItem` for tool calls only (not persisted as EventMsg)
     async fn handle_replay_history(&mut self, history: Vec<RolloutItem>) -> Result<(), Error> {
+        let mut announced_tool_calls = HashSet::new();
         for item in history {
             match item {
                 RolloutItem::EventMsg(event_msg) => {
                     self.replay_event_msg(&event_msg).await;
                 }
                 RolloutItem::ResponseItem(response_item) => {
-                    self.replay_response_item(&response_item).await;
+                    self.replay_response_item(&response_item, &mut announced_tool_calls)
+                        .await;
                 }
                 // Skip SessionMeta, TurnContext, Compacted
                 _ => {}
@@ -3405,8 +3686,13 @@ impl<A: Auth> ThreadActor<A> {
 
     /// Convert and send a single ResponseItem as ACP notification(s) during replay.
     /// Only handles tool calls - messages/reasoning are handled via EventMsg.
-    async fn replay_response_item(&self, item: &ResponseItem) {
-        send_response_item_notification(&self.client, &self.config.cwd, item).await;
+    async fn replay_response_item(
+        &self,
+        item: &ResponseItem,
+        announced_tool_calls: &mut HashSet<ToolCallId>,
+    ) {
+        send_response_item_notification(&self.client, &self.config.cwd, item, announced_tool_calls)
+            .await;
     }
 
     async fn handle_event(&mut self, Event { id, msg }: Event) {
@@ -3647,7 +3933,7 @@ mod tests {
     }
 
     #[test]
-    fn test_limit_inline_edit_content_summarizes_large_diffs() {
+    fn test_limit_inline_edit_content_truncates_large_diffs() {
         let locations = vec![ToolCallLocation::new(PathBuf::from("/tmp/test.rs"))];
         let content = vec![
             ToolCallContent::from(
@@ -3662,22 +3948,75 @@ mod tests {
 
         let limited = limit_inline_edit_content(&locations, content);
 
-        assert_eq!(limited.len(), 2);
+        assert_eq!(limited.len(), 3);
         match &limited[0] {
             ToolCallContent::Content(content) => match &content.content {
                 ContentBlock::Text(text) => {
-                    assert!(text.text.contains("Patch preview omitted"));
+                    assert!(text.text.contains("Patch preview truncated"));
                 }
                 other => panic!("expected text summary, got {other:?}"),
             },
             other => panic!("expected summarized content block, got {other:?}"),
         }
         match &limited[1] {
+            ToolCallContent::Diff(diff) => {
+                assert!(diff.new_text.contains("[diff preview truncated]"));
+                assert!(
+                    diff.old_text
+                        .as_ref()
+                        .is_some_and(|text| text.contains("[diff preview truncated]"))
+                );
+            }
+            other => panic!("expected preserved truncated diff, got {other:?}"),
+        }
+        match &limited[2] {
             ToolCallContent::Content(content) => match &content.content {
                 ContentBlock::Text(text) => assert_eq!(text.text, "Needs review"),
                 other => panic!("expected trailing text content, got {other:?}"),
             },
             other => panic!("expected preserved text block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_limit_inline_edit_content_preserves_line_structure_when_truncating() {
+        let locations = vec![ToolCallLocation::new(PathBuf::from("/tmp/test.rs"))];
+        let old_text = (0..2000)
+            .map(|idx| format!("old-line-{idx:04}\n"))
+            .collect::<String>();
+        let new_text = (0..2000)
+            .map(|idx| format!("new-line-{idx:04}\n"))
+            .collect::<String>();
+        let content = vec![ToolCallContent::from(
+            Diff::new(PathBuf::from("/tmp/test.rs"), new_text).old_text(old_text),
+        )];
+
+        let limited = limit_inline_edit_content(&locations, content);
+
+        let ToolCallContent::Diff(diff) = &limited[1] else {
+            panic!("expected preserved truncated diff");
+        };
+
+        let marker = "... [diff preview truncated] ...";
+        for text in [
+            &diff.new_text,
+            diff.old_text.as_ref().expect("expected old_text"),
+        ] {
+            let lines = text.lines().collect::<Vec<_>>();
+            assert!(lines.contains(&marker), "expected truncation marker line");
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with("new-line-") || line.starts_with("old-line-"))
+            );
+            assert!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with("new-line-") || line.starts_with("old-line-"))
+                    .all(|line| line.len() == "new-line-0000".len()
+                        || line.len() == "old-line-0000".len()),
+                "expected truncated preview to keep full line-shaped records"
+            );
         }
     }
 
@@ -4808,6 +5147,389 @@ mod tests {
             .expect("expected live apply_patch completion update");
 
         assert_eq!(completed_update.tool_call_id, tool_call_id);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_live_raw_custom_tool_call_is_announced_before_output() -> anyhow::Result<()> {
+        let session_id = SessionId::new("test");
+        let client = Arc::new(StubClient::new());
+        let session_client = SessionClient::with_client(session_id, client.clone(), Arc::default());
+        let thread = Arc::new(StubCodexThread::new());
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        let (message_tx, _message_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut prompt_state =
+            PromptState::new("submission-id".to_string(), thread, message_tx, response_tx);
+
+        let call_id = "call-live-custom".to_string();
+        let tool_call_id = ToolCallId::new(call_id.clone());
+
+        prompt_state
+            .handle_event(
+                &session_client,
+                EventMsg::RawResponseItem(RawResponseItemEvent {
+                    item: ResponseItem::CustomToolCall {
+                        id: None,
+                        status: None,
+                        call_id: call_id.clone(),
+                        name: "custom_fetch".to_string(),
+                        input: "{\"query\":\"ok\"}".to_string(),
+                    },
+                }),
+            )
+            .await;
+        prompt_state
+            .handle_event(
+                &session_client,
+                EventMsg::RawResponseItem(RawResponseItemEvent {
+                    item: ResponseItem::CustomToolCallOutput {
+                        call_id: call_id.clone(),
+                        output: codex_protocol::models::FunctionCallOutputPayload::from_text(
+                            "done".to_string(),
+                        ),
+                    },
+                }),
+            )
+            .await;
+
+        let notifications = client.notifications.lock().unwrap();
+        let tool_call_ix = notifications
+            .iter()
+            .position(|notification| {
+                matches!(
+                    &notification.update,
+                    SessionUpdate::ToolCall(tool_call)
+                        if tool_call.tool_call_id == tool_call_id
+                )
+            })
+            .expect("expected live custom tool call notification");
+        let completed_ix = notifications
+            .iter()
+            .position(|notification| {
+                matches!(
+                    &notification.update,
+                    SessionUpdate::ToolCallUpdate(update)
+                        if update.tool_call_id == tool_call_id
+                            && update.fields.status == Some(ToolCallStatus::Completed)
+                )
+            })
+            .expect("expected live custom tool completion update");
+
+        assert!(tool_call_ix < completed_ix);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_live_raw_custom_tool_output_without_prior_call_emits_placeholder()
+    -> anyhow::Result<()> {
+        let session_id = SessionId::new("test");
+        let client = Arc::new(StubClient::new());
+        let session_client = SessionClient::with_client(session_id, client.clone(), Arc::default());
+        let thread = Arc::new(StubCodexThread::new());
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        let (message_tx, _message_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut prompt_state =
+            PromptState::new("submission-id".to_string(), thread, message_tx, response_tx);
+
+        let call_id = "call-output-only".to_string();
+        let tool_call_id = ToolCallId::new(call_id.clone());
+
+        prompt_state
+            .handle_event(
+                &session_client,
+                EventMsg::RawResponseItem(RawResponseItemEvent {
+                    item: ResponseItem::CustomToolCallOutput {
+                        call_id: call_id.clone(),
+                        output: codex_protocol::models::FunctionCallOutputPayload::from_text(
+                            "done".to_string(),
+                        ),
+                    },
+                }),
+            )
+            .await;
+
+        let notifications = client.notifications.lock().unwrap();
+        let placeholder = notifications
+            .iter()
+            .find_map(|notification| match &notification.update {
+                SessionUpdate::ToolCall(tool_call) if tool_call.tool_call_id == tool_call_id => {
+                    Some(tool_call.clone())
+                }
+                _ => None,
+            })
+            .expect("expected placeholder tool call");
+        let completed_update = notifications
+            .iter()
+            .find_map(|notification| match &notification.update {
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.tool_call_id == tool_call_id
+                        && update.fields.status == Some(ToolCallStatus::Completed) =>
+                {
+                    Some(update.clone())
+                }
+                _ => None,
+            })
+            .expect("expected tool completion update");
+
+        assert_eq!(placeholder.status, ToolCallStatus::InProgress);
+        assert_eq!(placeholder.title, "Tool call");
+        assert_eq!(completed_update.tool_call_id, tool_call_id);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_replay_history_output_without_prior_call_emits_placeholder() -> anyhow::Result<()>
+    {
+        let (_session_id, client, _, message_tx, local_set) = setup(vec![]).await?;
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+
+        let call_id = "call-replay-output-only".to_string();
+        let tool_call_id = ToolCallId::new(call_id.clone());
+        let history = vec![RolloutItem::ResponseItem(
+            ResponseItem::CustomToolCallOutput {
+                call_id: call_id.clone(),
+                output: codex_protocol::models::FunctionCallOutputPayload::from_text(
+                    "ok".to_string(),
+                ),
+            },
+        )];
+
+        message_tx.send(ThreadMessage::ReplayHistory {
+            history,
+            response_tx,
+        })?;
+
+        tokio::try_join!(
+            async {
+                response_rx.await??;
+                drop(message_tx);
+                anyhow::Ok(())
+            },
+            async {
+                local_set.await;
+                anyhow::Ok(())
+            }
+        )?;
+
+        let notifications = client.notifications.lock().unwrap();
+        let placeholder = notifications
+            .iter()
+            .find_map(|notification| match &notification.update {
+                SessionUpdate::ToolCall(tool_call) if tool_call.tool_call_id == tool_call_id => {
+                    Some(tool_call.clone())
+                }
+                _ => None,
+            })
+            .expect("expected placeholder tool call during replay");
+        let completed_update = notifications
+            .iter()
+            .find_map(|notification| match &notification.update {
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.tool_call_id == tool_call_id
+                        && update.fields.status == Some(ToolCallStatus::Completed) =>
+                {
+                    Some(update.clone())
+                }
+                _ => None,
+            })
+            .expect("expected completion update during replay");
+
+        assert_eq!(placeholder.status, ToolCallStatus::InProgress);
+        assert_eq!(placeholder.title, "Tool call");
+        assert_eq!(completed_update.tool_call_id, tool_call_id);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_patch_apply_end_without_prior_begin_emits_placeholder() -> anyhow::Result<()> {
+        let session_id = SessionId::new("test");
+        let client = Arc::new(StubClient::new());
+        let session_client = SessionClient::with_client(session_id, client.clone(), Arc::default());
+        let thread = Arc::new(StubCodexThread::new());
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        let (message_tx, _message_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut prompt_state =
+            PromptState::new("submission-id".to_string(), thread, message_tx, response_tx);
+
+        let call_id = "call-patch-end-only".to_string();
+        let tool_call_id = ToolCallId::new(call_id.clone());
+
+        prompt_state
+            .handle_event(
+                &session_client,
+                EventMsg::PatchApplyEnd(PatchApplyEndEvent {
+                    call_id: call_id.clone(),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    success: true,
+                    changes: std::collections::HashMap::from([(
+                        PathBuf::from("src/end.rs"),
+                        FileChange::Add {
+                            content: "fn main() {}".to_string(),
+                        },
+                    )]),
+                    turn_id: "turn-id".to_string(),
+                    status: PatchApplyStatus::Completed,
+                }),
+            )
+            .await;
+
+        let notifications = client.notifications.lock().unwrap();
+        let placeholder = notifications
+            .iter()
+            .find_map(|notification| match &notification.update {
+                SessionUpdate::ToolCall(tool_call) if tool_call.tool_call_id == tool_call_id => {
+                    Some(tool_call.clone())
+                }
+                _ => None,
+            })
+            .expect("expected placeholder patch tool call");
+        let completed_update = notifications
+            .iter()
+            .find_map(|notification| match &notification.update {
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.tool_call_id == tool_call_id
+                        && update.fields.status == Some(ToolCallStatus::Completed) =>
+                {
+                    Some(update.clone())
+                }
+                _ => None,
+            })
+            .expect("expected patch completion update");
+
+        assert_eq!(placeholder.title, "Edit src/end.rs");
+        assert_eq!(placeholder.kind, ToolKind::Edit);
+        assert_eq!(placeholder.status, ToolCallStatus::InProgress);
+        assert_eq!(completed_update.tool_call_id, tool_call_id);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_tool_response_without_request_emits_placeholder() -> anyhow::Result<()> {
+        let session_id = SessionId::new("test");
+        let client = Arc::new(StubClient::new());
+        let session_client = SessionClient::with_client(session_id, client.clone(), Arc::default());
+        let thread = Arc::new(StubCodexThread::new());
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        let (message_tx, _message_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut prompt_state =
+            PromptState::new("submission-id".to_string(), thread, message_tx, response_tx);
+
+        let call_id = "call-dynamic-end-only".to_string();
+        let tool_call_id = ToolCallId::new(call_id.clone());
+
+        prompt_state
+            .handle_event(
+                &session_client,
+                EventMsg::DynamicToolCallResponse(DynamicToolCallResponseEvent {
+                    call_id: call_id.clone(),
+                    turn_id: "turn-id".to_string(),
+                    tool: "custom_fetch".to_string(),
+                    arguments: serde_json::json!({ "query": "ok" }),
+                    content_items: vec![DynamicToolCallOutputContentItem::InputText {
+                        text: "done".to_string(),
+                    }],
+                    success: true,
+                    error: None,
+                    duration: std::time::Duration::from_secs(0),
+                }),
+            )
+            .await;
+
+        let notifications = client.notifications.lock().unwrap();
+        let placeholder = notifications
+            .iter()
+            .find_map(|notification| match &notification.update {
+                SessionUpdate::ToolCall(tool_call) if tool_call.tool_call_id == tool_call_id => {
+                    Some(tool_call.clone())
+                }
+                _ => None,
+            })
+            .expect("expected placeholder dynamic tool call");
+        let completed_update = notifications
+            .iter()
+            .find_map(|notification| match &notification.update {
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.tool_call_id == tool_call_id
+                        && update.fields.status == Some(ToolCallStatus::Completed) =>
+                {
+                    Some(update.clone())
+                }
+                _ => None,
+            })
+            .expect("expected dynamic tool completion update");
+
+        assert_eq!(placeholder.title, "Tool: custom_fetch");
+        assert_eq!(placeholder.kind, ToolKind::Other);
+        assert_eq!(placeholder.status, ToolCallStatus::InProgress);
+        assert_eq!(completed_update.tool_call_id, tool_call_id);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_web_search_update_without_begin_emits_placeholder() -> anyhow::Result<()> {
+        let session_id = SessionId::new("test");
+        let client = Arc::new(StubClient::new());
+        let session_client = SessionClient::with_client(session_id, client.clone(), Arc::default());
+        let thread = Arc::new(StubCodexThread::new());
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        let (message_tx, _message_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut prompt_state =
+            PromptState::new("submission-id".to_string(), thread, message_tx, response_tx);
+
+        let call_id = "call-web-search-update-only".to_string();
+        let tool_call_id = ToolCallId::new(call_id.clone());
+
+        prompt_state
+            .handle_event(
+                &session_client,
+                EventMsg::WebSearchEnd(WebSearchEndEvent {
+                    call_id: call_id.clone(),
+                    query: "empty_generated_rule_script".to_string(),
+                    action: WebSearchAction::Search {
+                        query: Some("empty_generated_rule_script".to_string()),
+                        queries: None,
+                    },
+                }),
+            )
+            .await;
+
+        let notifications = client.notifications.lock().unwrap();
+        let placeholder = notifications
+            .iter()
+            .find_map(|notification| match &notification.update {
+                SessionUpdate::ToolCall(tool_call) if tool_call.tool_call_id == tool_call_id => {
+                    Some(tool_call.clone())
+                }
+                _ => None,
+            })
+            .expect("expected placeholder web search tool call");
+        let in_progress_update = notifications
+            .iter()
+            .find_map(|notification| match &notification.update {
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.tool_call_id == tool_call_id
+                        && update.fields.status == Some(ToolCallStatus::InProgress) =>
+                {
+                    Some(update.clone())
+                }
+                _ => None,
+            })
+            .expect("expected web search in-progress update");
+
+        assert_eq!(
+            placeholder.title,
+            "Searching for: empty_generated_rule_script"
+        );
+        assert_eq!(placeholder.kind, ToolKind::Fetch);
+        assert_eq!(placeholder.status, ToolCallStatus::InProgress);
+        assert_eq!(in_progress_update.tool_call_id, tool_call_id);
 
         Ok(())
     }
